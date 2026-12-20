@@ -1,0 +1,103 @@
+name: JDK 25 ARM64 release with symbols
+
+on:
+  workflow_dispatch:
+    inputs:
+      ndk:
+        description: 'NDK revision (r27d from crash ELF, r28 from FCL script)'
+        type: choice
+        options: [r27d, r28]
+        default: r27d
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      JDK_COMMIT: b1ae8f3bc39b4ca870fe95dc385583cf565b1161
+      NDK_REVISION: ${{ inputs.ndk }}
+    steps:
+      - name: Checkout historical FCL build scripts
+        uses: actions/checkout@v4
+        with:
+          repository: FCL-Team/Android-OpenJDK-Build
+          ref: e1f447b392150d1e2adeefb86e642c677246cbec
+          persist-credentials: false
+
+      - name: Pin sources and toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          sed -i "s/^export NDK_VERSION=.*/export NDK_VERSION=$NDK_REVISION/" set_devkit_path.sh
+          grep -Fx "export NDK_VERSION=$NDK_REVISION" set_devkit_path.sh
+          cat > clone_jdk.sh <<'SCRIPT'
+          #!/bin/bash
+          set -euo pipefail
+          git init openjdk
+          git -C openjdk remote add origin https://github.com/openjdk/jdk25u.git
+          git -C openjdk fetch --depth=1 origin "$JDK_COMMIT"
+          git -C openjdk checkout --detach FETCH_HEAD
+          test "$(git -C openjdk rev-parse HEAD)" = "$JDK_COMMIT"
+          git -C openjdk apply --check --whitespace=fix "$PWD/patches/jdk25u_android.diff"
+          SCRIPT
+          chmod +x clone_jdk.sh
+
+      - name: Build and package original-style ARM64 release
+        shell: bash
+        run: |
+          unset ANDROID_NDK_ROOT ANDROID_NDK_HOME
+          export JVM_VARIANTS=server
+          bash ci_build_arch_aarch64.sh
+
+      - name: Collect JVM symbols and provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p symbols
+          build=openjdk/build/linux-aarch64-server-release
+          for dir in "$build" jdkout dizout jreout; do
+            if [[ -d "$dir" ]]; then
+              find "$dir" -type f \( -name libjvm.so -o -name 'libjvm*.debuginfo' -o -name 'libjvm*.diz' -o -name 'libjvm*.debug' \) -print0 | while IFS= read -r -d '' path; do
+                cp --parents "$path" symbols/
+              done
+            fi
+          done
+          test -f jreout/lib/server/libjvm.so
+          if ! find symbols -type f \( -name 'libjvm*.debuginfo' -o -name 'libjvm*.diz' -o -name 'libjvm*.debug' \) | grep -q .; then
+            echo 'No separate JVM debug symbols found' >&2
+            exit 1
+          fi
+          cp jreout/release symbols/jre-release.txt
+          cp "$build/spec.gmk" symbols/ 2>/dev/null || true
+          cp "$build/configure.log" symbols/ 2>/dev/null || true
+          git -C openjdk rev-parse HEAD > symbols/openjdk-commit.txt
+          git -C openjdk diff --stat > symbols/android-patch-stat.txt
+          git rev-parse HEAD > symbols/fcl-commit.txt
+          ndk="android-ndk-$NDK_REVISION"
+          cp "$ndk/source.properties" symbols/ndk-source.properties
+          "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version > symbols/clang-version.txt
+          readelf -lW jreout/lib/server/libjvm.so > symbols/libjvm-program-headers.txt
+          readelf -SW jreout/lib/server/libjvm.so > symbols/libjvm-sections.txt
+          readelf -n jreout/lib/server/libjvm.so > symbols/libjvm-notes.txt
+          "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objcopy" --dump-section .text=symbols/libjvm.text jreout/lib/server/libjvm.so
+          (cd symbols && find . -type f -print0 | sort -z | xargs -0 sha256sum) > SHA256SUMS
+          mv SHA256SUMS symbols/
+          sha256sum jreout/lib/server/libjvm.so
+          tar -cJf jdk25-arm64-symbols.tar.xz symbols
+
+      - name: Upload JRE
+        uses: actions/upload-artifact@v4
+        with:
+          name: jre25-arm64-${{ inputs.ndk }}
+          path: jre25*.tar.xz
+          if-no-files-found: error
+
+      - name: Upload symbols and build metadata
+        uses: actions/upload-artifact@v4
+        with:
+          name: jdk25-arm64-symbols-${{ inputs.ndk }}
+          path: jdk25-arm64-symbols.tar.xz
+          if-no-files-found: error
