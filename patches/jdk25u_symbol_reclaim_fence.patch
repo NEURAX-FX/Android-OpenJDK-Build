@@ -1,0 +1,64 @@
+diff --git a/src/hotspot/share/utilities/concurrentHashTable.inline.hpp b/src/hotspot/share/utilities/concurrentHashTable.inline.hpp
+--- a/src/hotspot/share/utilities/concurrentHashTable.inline.hpp
++++ b/src/hotspot/share/utilities/concurrentHashTable.inline.hpp
+@@ -528,11 +528,18 @@
+     GrowableArrayCHeap<Node*, MT> extra(0); // use this buffer if StackBufferSize is not enough
+     size_t nd = delete_check_nodes(bucket, eval_f, StackBufferSize, ndel_stack, extra);
+     bucket->unlock();
+-    if (is_mt) {
+-      GlobalCounter::write_synchronize();
+-    } else {
+-      write_synchonize_on_visible_epoch(thread);
+-    }
++    // FCL experimental mitigation: do not elide a grace period before
++    // reclaiming Symbol nodes on Android/AArch64. Other tables are unchanged.
++#if defined(__ANDROID__) && defined(__aarch64__)
++    const bool force_symbol_grace_period = MT == mtSymbol && nd != 0;
++#else
++    const bool force_symbol_grace_period = false;
++#endif
++    if (is_mt || force_symbol_grace_period) {
++      GlobalCounter::write_synchronize();
++    } else {
++      write_synchonize_on_visible_epoch(thread);
++    }
+     for (size_t node_it = 0; node_it < nd; node_it++) {
+       Node*& ndel = node_it < StackBufferSize ? ndel_stack[node_it] : extra.at(static_cast<int>(node_it - StackBufferSize));
+       del_f(ndel->value());
+@@ -701,8 +708,17 @@
+     // We can only move 1 pointer otherwise a reader might be moved to the wrong
+     // chain. E.g. looking for even hash value but got moved to the odd bucket
+     // chain.
+-    write_synchonize_on_visible_epoch(thread);
+-    if (delete_me != nullptr) {
++    // Keep the existing migration protocol, but require an actual grace
++    // period whenever the next action is reclaiming a Symbol node.
++#if defined(__ANDROID__) && defined(__aarch64__)
++    if (MT == mtSymbol && delete_me != nullptr) {
++      GlobalCounter::write_synchronize();
++    } else
++#endif
++    {
++      write_synchonize_on_visible_epoch(thread);
++    }
++    if (delete_me != nullptr) {
+       Node::destroy_node(_context, delete_me);
+       delete_me = nullptr;
+     }
+diff --git a/src/hotspot/share/classfile/symbolTable.cpp b/src/hotspot/share/classfile/symbolTable.cpp
+--- a/src/hotspot/share/classfile/symbolTable.cpp
++++ b/src/hotspot/share/classfile/symbolTable.cpp
+@@ -201,8 +201,11 @@
+   }
+ };
+ 
+-void SymbolTable::create_table ()  {
+-  size_t start_size_log_2 = log2i_ceil(SymbolTableSize);
++void SymbolTable::create_table ()  {
++#if defined(__ANDROID__) && defined(__aarch64__)
++  log_info(symboltable)("FCL_SYMBOL_RECLAIM_FENCE enabled (experimental)");
++#endif
++  size_t start_size_log_2 = log2i_ceil(SymbolTableSize);
+   _current_size = ((size_t)1) << start_size_log_2;
+   log_trace(symboltable)("Start size: %zu (%zu)",
+                          _current_size, start_size_log_2);
