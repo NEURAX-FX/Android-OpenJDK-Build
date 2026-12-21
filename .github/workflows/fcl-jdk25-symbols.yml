@@ -8,6 +8,10 @@ on:
         type: choice
         options: [r27d, r28]
         default: r27d
+      symbol_diagnostics:
+        description: 'Enable targeted SymbolTable link corruption diagnostics'
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -19,6 +23,8 @@ jobs:
     env:
       JDK_COMMIT: b1ae8f3bc39b4ca870fe95dc385583cf565b1161
       NDK_REVISION: ${{ inputs.ndk }}
+      SYMBOL_DIAGNOSTICS: ${{ inputs.symbol_diagnostics }}
+      BUILD_FLAVOR: ${{ inputs.symbol_diagnostics && 'symbol-link-diag' || 'baseline' }}
     steps:
       - name: Checkout historical FCL build scripts
         uses: actions/checkout@v4
@@ -26,6 +32,16 @@ jobs:
           repository: FCL-Team/Android-OpenJDK-Build
           ref: e1f447b392150d1e2adeefb86e642c677246cbec
           persist-credentials: false
+
+      - name: Checkout diagnostic patch from workflow revision
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          path: diagnostic-input
+          persist-credentials: false
+          sparse-checkout: patches/jdk25u_symbol_link_diagnostics.patch
+          sparse-checkout-cone-mode: false
 
       - name: Pin sources and toolchain
         shell: bash
@@ -44,6 +60,23 @@ jobs:
           git -C openjdk apply --check --whitespace=fix "$PWD/patches/jdk25u_android.diff"
           SCRIPT
           chmod +x clone_jdk.sh
+          cp diagnostic-input/patches/jdk25u_symbol_link_diagnostics.patch patches/
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('build_jdk.sh')
+          s = p.read_text()
+          old = 'git apply --reject --whitespace=fix ../patches/jdk25u_android.diff || echo "git apply failed (Android patch set)"'
+          new = '''git apply --check --whitespace=fix ../patches/jdk25u_android.diff
+          git apply --whitespace=fix ../patches/jdk25u_android.diff
+          if [[ "$SYMBOL_DIAGNOSTICS" == "true" ]]; then
+            git apply --check ../patches/jdk25u_symbol_link_diagnostics.patch
+            git apply ../patches/jdk25u_symbol_link_diagnostics.patch
+            grep -F FCL_SYMBOL_LINK_SUSPECT src/hotspot/share/utilities/concurrentHashTable.hpp
+          fi'''
+          if s.count(old) != 1:
+              raise SystemExit('Unexpected FCL build_jdk.sh patch hook; refusing to build')
+          p.write_text(s.replace(old, new))
+          PY
 
       - name: Build and package original-style ARM64 release
         shell: bash
@@ -74,7 +107,13 @@ jobs:
           cp "$build/spec.gmk" symbols/ 2>/dev/null || true
           cp "$build/configure.log" symbols/ 2>/dev/null || true
           git -C openjdk rev-parse HEAD > symbols/openjdk-commit.txt
-          git -C openjdk diff --stat > symbols/android-patch-stat.txt
+          git -C openjdk diff --stat > symbols/applied-patch-stat.txt
+          git -C openjdk diff --binary > symbols/applied-source.diff
+          printf '%s\n' "$BUILD_FLAVOR" > symbols/build-flavor.txt
+          cp patches/jdk25u_symbol_link_diagnostics.patch symbols/
+          if [[ "$SYMBOL_DIAGNOSTICS" == "true" ]]; then
+            LC_ALL=C grep -aFq FCL_SYMBOL_LINK_SUSPECT jreout/lib/server/libjvm.so
+          fi
           git rev-parse HEAD > symbols/fcl-commit.txt
           ndk="android-ndk-$NDK_REVISION"
           cp "$ndk/source.properties" symbols/ndk-source.properties
@@ -91,13 +130,13 @@ jobs:
       - name: Upload JRE
         uses: actions/upload-artifact@v4
         with:
-          name: jre25-arm64-${{ inputs.ndk }}
+          name: jre25-arm64-${{ inputs.ndk }}-${{ env.BUILD_FLAVOR }}
           path: jre25*.tar.xz
           if-no-files-found: error
 
       - name: Upload symbols and build metadata
         uses: actions/upload-artifact@v4
         with:
-          name: jdk25-arm64-symbols-${{ inputs.ndk }}
+          name: jdk25-arm64-symbols-${{ inputs.ndk }}-${{ env.BUILD_FLAVOR }}
           path: jdk25-arm64-symbols.tar.xz
           if-no-files-found: error
