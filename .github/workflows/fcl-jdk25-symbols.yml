@@ -9,10 +9,10 @@ on:
         options: [r27d, r28]
         default: r27d
       symbol_diagnostics:
-        description: 'SymbolTable diagnostics: baseline, V1 signature, or V2 link history'
+        description: 'SymbolTable build: baseline, V1, V2 history, or experimental reclaim-fence'
         type: choice
-        options: [baseline, v1, v2]
-        default: v2
+        options: [baseline, v1, v2, reclaim-fence]
+        default: reclaim-fence
 
 permissions:
   contents: read
@@ -25,7 +25,7 @@ jobs:
       JDK_COMMIT: b1ae8f3bc39b4ca870fe95dc385583cf565b1161
       NDK_REVISION: ${{ inputs.ndk }}
       SYMBOL_DIAGNOSTICS: ${{ inputs.symbol_diagnostics }}
-      BUILD_FLAVOR: ${{ inputs.symbol_diagnostics == 'v2' && 'symbol-link-diag-v2' || inputs.symbol_diagnostics == 'v1' && 'symbol-link-diag' || 'baseline' }}
+      BUILD_FLAVOR: ${{ inputs.symbol_diagnostics == 'reclaim-fence' && 'symbol-reclaim-fence' || inputs.symbol_diagnostics == 'v2' && 'symbol-link-diag-v2' || inputs.symbol_diagnostics == 'v1' && 'symbol-link-diag' || 'baseline' }}
     steps:
       - name: Checkout historical FCL build scripts
         uses: actions/checkout@v4
@@ -44,6 +44,7 @@ jobs:
           sparse-checkout: |
             patches/jdk25u_symbol_link_diagnostics.patch
             patches/jdk25u_symbol_link_history_v2.patch
+            patches/jdk25u_symbol_reclaim_fence.patch
           sparse-checkout-cone-mode: false
 
       - name: Pin sources and toolchain
@@ -65,6 +66,7 @@ jobs:
           chmod +x clone_jdk.sh
           cp diagnostic-input/patches/jdk25u_symbol_link_diagnostics.patch patches/
           cp diagnostic-input/patches/jdk25u_symbol_link_history_v2.patch patches/
+          cp diagnostic-input/patches/jdk25u_symbol_reclaim_fence.patch patches/
           python3 - <<'PY'
           from pathlib import Path
           p = Path('build_jdk.sh')
@@ -73,7 +75,7 @@ jobs:
           new = '''git apply --check --whitespace=fix ../patches/jdk25u_android.diff
           git apply --whitespace=fix ../patches/jdk25u_android.diff
           case "$SYMBOL_DIAGNOSTICS" in
-            baseline|v1|v2) ;;
+            baseline|v1|v2|reclaim-fence) ;;
             *) echo "Invalid diagnostic mode: $SYMBOL_DIAGNOSTICS" >&2; exit 1 ;;
           esac
           if [[ "$SYMBOL_DIAGNOSTICS" != "baseline" ]]; then
@@ -85,6 +87,11 @@ jobs:
             git apply --check ../patches/jdk25u_symbol_link_history_v2.patch
             git apply ../patches/jdk25u_symbol_link_history_v2.patch
             grep -F 'FCL_SYMBOL_LINK_SUSPECT V2' src/hotspot/share/classfile/symbolTable.cpp
+          fi
+          if [[ "$SYMBOL_DIAGNOSTICS" == "reclaim-fence" ]]; then
+            git apply --check ../patches/jdk25u_symbol_reclaim_fence.patch
+            git apply ../patches/jdk25u_symbol_reclaim_fence.patch
+            grep -F FCL_SYMBOL_RECLAIM_FENCE src/hotspot/share/classfile/symbolTable.cpp
           fi'''
           if s.count(old) != 1:
               raise SystemExit('Unexpected FCL build_jdk.sh patch hook; refusing to build')
@@ -125,11 +132,15 @@ jobs:
           printf '%s\n' "$BUILD_FLAVOR" > symbols/build-flavor.txt
           cp patches/jdk25u_symbol_link_diagnostics.patch symbols/
           cp patches/jdk25u_symbol_link_history_v2.patch symbols/
+          cp patches/jdk25u_symbol_reclaim_fence.patch symbols/
           if [[ "$SYMBOL_DIAGNOSTICS" != "baseline" ]]; then
             LC_ALL=C grep -aFq FCL_SYMBOL_LINK_SUSPECT jreout/lib/server/libjvm.so
           fi
           if [[ "$SYMBOL_DIAGNOSTICS" == "v2" ]]; then
             LC_ALL=C grep -aFq 'FCL_SYMBOL_LINK_SUSPECT V2' jreout/lib/server/libjvm.so
+          fi
+          if [[ "$SYMBOL_DIAGNOSTICS" == "reclaim-fence" ]]; then
+            LC_ALL=C grep -aFq FCL_SYMBOL_RECLAIM_FENCE jreout/lib/server/libjvm.so
           fi
           git rev-parse HEAD > symbols/fcl-commit.txt
           ndk="android-ndk-$NDK_REVISION"
