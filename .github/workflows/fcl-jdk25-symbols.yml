@@ -9,9 +9,10 @@ on:
         options: [r27d, r28]
         default: r27d
       symbol_diagnostics:
-        description: 'Enable targeted SymbolTable link corruption diagnostics'
-        type: boolean
-        default: true
+        description: 'SymbolTable diagnostics: baseline, V1 signature, or V2 link history'
+        type: choice
+        options: [baseline, v1, v2]
+        default: v2
 
 permissions:
   contents: read
@@ -24,7 +25,7 @@ jobs:
       JDK_COMMIT: b1ae8f3bc39b4ca870fe95dc385583cf565b1161
       NDK_REVISION: ${{ inputs.ndk }}
       SYMBOL_DIAGNOSTICS: ${{ inputs.symbol_diagnostics }}
-      BUILD_FLAVOR: ${{ inputs.symbol_diagnostics && 'symbol-link-diag' || 'baseline' }}
+      BUILD_FLAVOR: ${{ inputs.symbol_diagnostics == 'v2' && 'symbol-link-diag-v2' || inputs.symbol_diagnostics == 'v1' && 'symbol-link-diag' || 'baseline' }}
     steps:
       - name: Checkout historical FCL build scripts
         uses: actions/checkout@v4
@@ -40,7 +41,9 @@ jobs:
           ref: ${{ github.sha }}
           path: diagnostic-input
           persist-credentials: false
-          sparse-checkout: patches/jdk25u_symbol_link_diagnostics.patch
+          sparse-checkout: |
+            patches/jdk25u_symbol_link_diagnostics.patch
+            patches/jdk25u_symbol_link_history_v2.patch
           sparse-checkout-cone-mode: false
 
       - name: Pin sources and toolchain
@@ -61,6 +64,7 @@ jobs:
           SCRIPT
           chmod +x clone_jdk.sh
           cp diagnostic-input/patches/jdk25u_symbol_link_diagnostics.patch patches/
+          cp diagnostic-input/patches/jdk25u_symbol_link_history_v2.patch patches/
           python3 - <<'PY'
           from pathlib import Path
           p = Path('build_jdk.sh')
@@ -68,10 +72,19 @@ jobs:
           old = 'git apply --reject --whitespace=fix ../patches/jdk25u_android.diff || echo "git apply failed (Android patch set)"'
           new = '''git apply --check --whitespace=fix ../patches/jdk25u_android.diff
           git apply --whitespace=fix ../patches/jdk25u_android.diff
-          if [[ "$SYMBOL_DIAGNOSTICS" == "true" ]]; then
+          case "$SYMBOL_DIAGNOSTICS" in
+            baseline|v1|v2) ;;
+            *) echo "Invalid diagnostic mode: $SYMBOL_DIAGNOSTICS" >&2; exit 1 ;;
+          esac
+          if [[ "$SYMBOL_DIAGNOSTICS" != "baseline" ]]; then
             git apply --check ../patches/jdk25u_symbol_link_diagnostics.patch
             git apply ../patches/jdk25u_symbol_link_diagnostics.patch
             grep -F FCL_SYMBOL_LINK_SUSPECT src/hotspot/share/utilities/concurrentHashTable.hpp
+          fi
+          if [[ "$SYMBOL_DIAGNOSTICS" == "v2" ]]; then
+            git apply --check ../patches/jdk25u_symbol_link_history_v2.patch
+            git apply ../patches/jdk25u_symbol_link_history_v2.patch
+            grep -F 'FCL_SYMBOL_LINK_SUSPECT V2' src/hotspot/share/classfile/symbolTable.cpp
           fi'''
           if s.count(old) != 1:
               raise SystemExit('Unexpected FCL build_jdk.sh patch hook; refusing to build')
@@ -111,8 +124,12 @@ jobs:
           git -C openjdk diff --binary > symbols/applied-source.diff
           printf '%s\n' "$BUILD_FLAVOR" > symbols/build-flavor.txt
           cp patches/jdk25u_symbol_link_diagnostics.patch symbols/
-          if [[ "$SYMBOL_DIAGNOSTICS" == "true" ]]; then
+          cp patches/jdk25u_symbol_link_history_v2.patch symbols/
+          if [[ "$SYMBOL_DIAGNOSTICS" != "baseline" ]]; then
             LC_ALL=C grep -aFq FCL_SYMBOL_LINK_SUSPECT jreout/lib/server/libjvm.so
+          fi
+          if [[ "$SYMBOL_DIAGNOSTICS" == "v2" ]]; then
+            LC_ALL=C grep -aFq 'FCL_SYMBOL_LINK_SUSPECT V2' jreout/lib/server/libjvm.so
           fi
           git rev-parse HEAD > symbols/fcl-commit.txt
           ndk="android-ndk-$NDK_REVISION"
