@@ -1,0 +1,130 @@
+diff --git a/src/hotspot/share/utilities/concurrentHashTable.hpp b/src/hotspot/share/utilities/concurrentHashTable.hpp
+--- a/src/hotspot/share/utilities/concurrentHashTable.hpp
++++ b/src/hotspot/share/utilities/concurrentHashTable.hpp
+@@ -27,7 +27,8 @@
+ 
+ #include "memory/allocation.hpp"
+ #include "runtime/mutex.hpp"
+-#include "utilities/globalCounter.hpp"
++#include "utilities/debug.hpp"
++#include "utilities/globalCounter.hpp"
+ #include "utilities/globalDefinitions.hpp"
+ #include "utilities/growableArray.hpp"
+ #include "utilities/tableStatistics.hpp"
+@@ -72,14 +73,33 @@
+     Node * volatile _next;
+     VALUE _value;
+    public:
+-    Node(const VALUE& value, Node* next = nullptr)
+-      : _next(next), _value(value) {
++    // FCL diagnostic: detect the observed non-null, low-32-bits-zero link.
++    // This is a signature check, not a general pointer validity test. It is
++    // deliberately restricted to Android/AArch64 SymbolTable instances.
++    // Do not probe the suspect address, allocate, log on the normal path,
++    // or change the Node layout / memory ordering.
++    static void check_link(const char* operation, const volatile void* slot, Node* node) {
++#if defined(__ANDROID__) && defined(__aarch64__)
++      if (MT == mtSymbol && node != nullptr &&
++          (((uintptr_t)node & (uintptr_t)0xffffffffu) == 0)) {
++        fatal("FCL_SYMBOL_LINK_SUSPECT op=%s slot=" PTR_FORMAT " target=" PTR_FORMAT,
++              operation, (uintptr_t)slot, (uintptr_t)node);
++      }
++#endif
++    }
++
++    Node(const VALUE& value, Node* next = nullptr)
++      : _next(next), _value(value) {
++      check_link("construct-next", &_next, next);
+       assert((((uintptr_t)this) & ((uintptr_t)0x3)) == 0,
+              "Must 16 bit aligned.");
+     }
+ 
+     Node* next() const;
+-    void set_next(Node* node)         { _next = node; }
++    void set_next(Node* node) {
++      check_link("write-next", &_next, node);
++      _next = node;
++    }
+     Node* const volatile * next_ptr() { return &_next; }
+ #ifdef ASSERT
+     size_t saved_hash() const         { return _saved_hash; }
+diff --git a/src/hotspot/share/utilities/concurrentHashTable.inline.hpp b/src/hotspot/share/utilities/concurrentHashTable.inline.hpp
+--- a/src/hotspot/share/utilities/concurrentHashTable.inline.hpp
++++ b/src/hotspot/share/utilities/concurrentHashTable.inline.hpp
+@@ -63,7 +63,9 @@
+ ConcurrentHashTable<CONFIG, MT>::
+   Node::next() const
+ {
+-  return Atomic::load_acquire(&_next);
++  Node* node = Atomic::load_acquire(&_next);
++  Node::check_link("read-next", &_next, node);
++  return node;
+ }
+ 
+ // Bucket
+@@ -72,7 +74,9 @@
+ ConcurrentHashTable<CONFIG, MT>::
+   Bucket::first_raw() const
+ {
+-  return Atomic::load_acquire(&_first);
++  Node* node = Atomic::load_acquire(&_first);
++  Node::check_link("read-bucket", &_first, clear_state(node));
++  return node;
+ }
+ 
+ template <typename CONFIG, MemTag MT>
+@@ -83,8 +87,11 @@
+ {
+   // Due to this assert this methods is not static.
+   assert(is_locked(), "Must be locked.");
+-  Node** tmp = (Node**)dst;
+-  Atomic::release_store(tmp, clear_set_state(node, *dst));
++  Node** tmp = (Node**)dst;
++  Node* old = *dst;
++  Node::check_link("overwrite-old-link", dst, clear_state(old));
++  Node::check_link("write-link", dst, clear_state(node));
++  Atomic::release_store(tmp, clear_set_state(node, old));
+ }
+ 
+ template <typename CONFIG, MemTag MT>
+@@ -93,7 +100,7 @@
+   Bucket::first() const
+ {
+   // We strip the states bit before returning the ptr.
+-  return clear_state(Atomic::load_acquire(&_first));
++  return clear_state(first_raw());
+ }
+ 
+ template <typename CONFIG, MemTag MT>
+@@ -136,7 +143,9 @@
+   assert(is_locked(), "Must be locked.");
+   Node* const volatile * ret = first_ptr();
+   while (clear_state(*ret) != nullptr) {
+-    ret = clear_state(*ret)->next_ptr();
++    Node* next = clear_state(*ret);
++    Node::check_link("read-last-next", ret, next);
++    ret = next->next_ptr();
+   }
+   release_assign_node_ptr(ret, node);
+ }
+@@ -150,7 +159,8 @@
+   if (is_locked()) {
+     return false;
+   }
+-  if (Atomic::cmpxchg(&_first, expect, node) == expect) {
++  Node::check_link("cas-bucket", &_first, clear_state(node));
++  if (Atomic::cmpxchg(&_first, expect, node) == expect) {
+     return true;
+   }
+   return false;
+@@ -186,7 +196,9 @@
+   Bucket::redirect()
+ {
+   assert(is_locked(), "Must be locked.");
+-  Atomic::release_store(&_first, set_state(_first, STATE_REDIRECT_BIT));
++  Node* raw = _first;
++  Node::check_link("redirect-bucket", &_first, clear_state(raw));
++  Atomic::release_store(&_first, set_state(raw, STATE_REDIRECT_BIT));
+ }
+ 
+ // InternalTable
