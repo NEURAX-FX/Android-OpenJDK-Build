@@ -1,0 +1,330 @@
+diff --git a/src/hotspot/share/utilities/concurrentHashTable.hpp b/src/hotspot/share/utilities/concurrentHashTable.hpp
+--- a/src/hotspot/share/utilities/concurrentHashTable.hpp
++++ b/src/hotspot/share/utilities/concurrentHashTable.hpp
+@@ -38,8 +38,19 @@
+ // type kept inside each Node and CONFIG contains hash and allocation methods.
+ // A CALLBACK_FUNC and LOOKUP_FUNC needs to be provided for get and insert.
+ 
+-class Thread;
+-class Mutex;
++class Thread;
++class Mutex;
++
++#if defined(__ANDROID__) && defined(__aarch64__)
++// Implemented in symbolTable.cpp; the template keeps other tables uninstrumented.
++namespace FclSymbolLinkDiagnostics {
++  enum Operation : uint8_t { INIT = 1, SET_NEXT = 2, RELEASE_STORE = 3 };
++  void allocated(uintptr_t slot, uintptr_t next);
++  void before_write(uintptr_t slot, uintptr_t old_next, uintptr_t next, Operation op);
++  void retiring(uintptr_t slot);
++  void report(const char* op, uintptr_t slot, uintptr_t target);
++}
++#endif
+ 
+ template <typename CONFIG, MemTag MT>
+ class ConcurrentHashTable : public CHeapObj<MT> {
+@@ -82,23 +93,35 @@
+ #if defined(__ANDROID__) && defined(__aarch64__)
+       if (MT == mtSymbol && node != nullptr &&
+           (((uintptr_t)node & (uintptr_t)0xffffffffu) == 0)) {
+-        fatal("FCL_SYMBOL_LINK_SUSPECT op=%s slot=" PTR_FORMAT " target=" PTR_FORMAT,
+-              operation, (uintptr_t)slot, (uintptr_t)node);
++        FclSymbolLinkDiagnostics::report(operation, (uintptr_t)slot, (uintptr_t)node);
+       }
+ #endif
+     }
+ 
+     Node(const VALUE& value, Node* next = nullptr)
+       : _next(next), _value(value) {
+-      check_link("construct-next", &_next, next);
++      check_link("construct-next", &_next, next);
++#if defined(__ANDROID__) && defined(__aarch64__)
++      if (MT == mtSymbol) {
++        FclSymbolLinkDiagnostics::allocated((uintptr_t)&_next, (uintptr_t)next);
++      }
++#endif
+       assert((((uintptr_t)this) & ((uintptr_t)0x3)) == 0,
+              "Must 16 bit aligned.");
+     }
+ 
+     Node* next() const;
+     void set_next(Node* node) {
+-      check_link("write-next", &_next, node);
+-      _next = node;
++      check_link("write-next", &_next, node);
++#if defined(__ANDROID__) && defined(__aarch64__)
++      if (MT == mtSymbol) {
++        Node* old = _next;
++        check_link("overwrite-old-next", &_next, old);
++        FclSymbolLinkDiagnostics::before_write((uintptr_t)&_next, (uintptr_t)old,
++                                               (uintptr_t)node, FclSymbolLinkDiagnostics::SET_NEXT);
++      }
++#endif
++      _next = node;
+     }
+     Node* const volatile * next_ptr() { return &_next; }
+ #ifdef ASSERT
+@@ -114,7 +137,12 @@
+     }
+     // Destroys a node.
+     static void destroy_node(void* context, Node* node) {
+-      CONFIG::free_node(context, (void*)node, node->_value);
++#if defined(__ANDROID__) && defined(__aarch64__)
++      if (MT == mtSymbol) {
++        FclSymbolLinkDiagnostics::retiring((uintptr_t)&node->_next);
++      }
++#endif
++      CONFIG::free_node(context, (void*)node, node->_value);
+     }
+ 
+     void print_on(outputStream* st) const {};
+diff --git a/src/hotspot/share/utilities/concurrentHashTable.inline.hpp b/src/hotspot/share/utilities/concurrentHashTable.inline.hpp
+--- a/src/hotspot/share/utilities/concurrentHashTable.inline.hpp
++++ b/src/hotspot/share/utilities/concurrentHashTable.inline.hpp
+@@ -91,7 +91,14 @@
+   Node* old = *dst;
+   Node::check_link("overwrite-old-link", dst, clear_state(old));
+   Node::check_link("write-link", dst, clear_state(node));
+-  Atomic::release_store(tmp, clear_set_state(node, old));
++  Node* updated = clear_set_state(node, old);
++#if defined(__ANDROID__) && defined(__aarch64__)
++  if (MT == mtSymbol && dst != &_first) {
++    FclSymbolLinkDiagnostics::before_write((uintptr_t)dst, (uintptr_t)old,
++                                           (uintptr_t)updated, FclSymbolLinkDiagnostics::RELEASE_STORE);
++  }
++#endif
++  Atomic::release_store(tmp, updated);
+ }
+ 
+ template <typename CONFIG, MemTag MT>
+diff --git a/src/hotspot/share/classfile/symbolTable.cpp b/src/hotspot/share/classfile/symbolTable.cpp
+--- a/src/hotspot/share/classfile/symbolTable.cpp
++++ b/src/hotspot/share/classfile/symbolTable.cpp
+@@ -35,7 +35,8 @@
+ #include "memory/resourceArea.hpp"
+ #include "oops/oop.inline.hpp"
+ #include "runtime/atomic.hpp"
+-#include "runtime/interfaceSupport.inline.hpp"
++#include "runtime/interfaceSupport.inline.hpp"
++#include "runtime/os.hpp"
+ #include "runtime/timerTrace.hpp"
+ #include "runtime/trimNativeHeap.hpp"
+ #include "services/diagnosticCommand.hpp"
+@@ -43,7 +44,216 @@
+ #include "utilities/concurrentHashTableTasks.inline.hpp"
+ #include "utilities/utf8.hpp"
+ 
+-// We used to not resize at all, so let's be conservative
++#if defined(__ANDROID__) && defined(__aarch64__)
++// FCL V2: bounded, out-of-line shadow history. All record fields are protected
++// by the set lock; normal read-side traversal never takes this lock.
++// The history records write INTENT, not proof that the following store ran.
++// It never dereferences a suspect pointer or allocates during error reporting.
++namespace {
++constexpr unsigned fcl_diag_set_bits = 19;
++constexpr size_t fcl_diag_set_count = size_t(1) << fcl_diag_set_bits;
++constexpr unsigned fcl_diag_ways = 4;
++enum FclDiagState : uint8_t { FCL_EMPTY = 0, FCL_LIVE = 1, FCL_RETIRE_ENTER = 2 };
++struct FclDiagRecord {
++  uintptr_t slot;
++  uint64_t generation;
++  uintptr_t intended_next;
++  uintptr_t old_observed;
++  uint32_t alloc_tid;
++  uint32_t writer_tid;
++  uint32_t retire_tid;
++  uint8_t state;
++  uint8_t last_op;
++  uint8_t prior_state;
++};
++struct FclDiagSet {
++  uint32_t lock;
++  FclDiagRecord records[fcl_diag_ways];
++};
++static_assert(sizeof(FclDiagRecord) == 48, "FCL V2 record layout");
++static_assert(sizeof(FclDiagSet) == 200, "FCL V2 set layout");
++static FclDiagSet fcl_diag_sets[fcl_diag_set_count];
++static uint64_t fcl_diag_generation;
++static uint64_t fcl_diag_alloc_miss;
++static uint64_t fcl_diag_write_miss;
++static uint64_t fcl_diag_retire_miss;
++static uint64_t fcl_diag_lock_drop;
++static uint64_t fcl_diag_retired_evictions;
++
++static uint32_t fcl_diag_tid() {
++  // A native thread's TID does not change during its lifetime.
++  static THREAD_LOCAL uint32_t tid = 0;
++  if (tid == 0) {
++    tid = (uint32_t)os::current_thread_id();
++  }
++  return tid;
++}
++
++static FclDiagSet& fcl_diag_set(uintptr_t slot) {
++  uint64_t x = (uint64_t)slot;
++  x ^= x >> 33;
++  x *= UINT64_C(0xff51afd7ed558ccd);
++  x ^= x >> 33;
++  x *= UINT64_C(0xc4ceb9fe1a85ec53);
++  x ^= x >> 33;
++  return fcl_diag_sets[x & (fcl_diag_set_count - 1)];
++}
++
++static bool fcl_diag_lock(FclDiagSet& set) {
++  // Bounded attempts: the diagnostic must not deadlock HotSpot.
++  for (unsigned i = 0; i < 32; ++i) {
++    uint32_t expected = 0;
++    if (__atomic_compare_exchange_n(&set.lock, &expected, 1, false,
++                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
++      return true;
++    }
++  }
++  __atomic_fetch_add(&fcl_diag_lock_drop, uint64_t(1), __ATOMIC_RELAXED);
++  return false;
++}
++
++static void fcl_diag_unlock(FclDiagSet& set) {
++  __atomic_store_n(&set.lock, 0, __ATOMIC_RELEASE);
++}
++
++static FclDiagRecord* fcl_diag_find(FclDiagSet& set, uintptr_t slot) {
++  for (unsigned i = 0; i < fcl_diag_ways; ++i) {
++    FclDiagRecord& r = set.records[i];
++    if (r.state != FCL_EMPTY && r.slot == slot) {
++      return &r;
++    }
++  }
++  return nullptr;
++}
++
++static const char* fcl_diag_state(unsigned state) {
++  switch (state) {
++    case FCL_LIVE: return "LIVE";
++    case FCL_RETIRE_ENTER: return "RETIRE_ENTER";
++    default: return "NONE";
++  }
++}
++
++static const char* fcl_diag_op(unsigned op) {
++  switch (op) {
++    case FclSymbolLinkDiagnostics::INIT: return "INIT";
++    case FclSymbolLinkDiagnostics::SET_NEXT: return "SET_NEXT";
++    case FclSymbolLinkDiagnostics::RELEASE_STORE: return "RELEASE_STORE";
++    default: return "NONE";
++  }
++}
++
++static uint64_t fcl_diag_count(const uint64_t* counter) {
++  return __atomic_load_n(counter, __ATOMIC_RELAXED);
++}
++} // anonymous namespace
++
++void FclSymbolLinkDiagnostics::allocated(uintptr_t slot, uintptr_t next) {
++  const uint32_t tid = fcl_diag_tid();
++  FclDiagSet& set = fcl_diag_set(slot);
++  if (!fcl_diag_lock(set)) {
++    return;
++  }
++  FclDiagRecord* r = fcl_diag_find(set, slot);
++  const uint8_t prior = r != nullptr ? r->state : uint8_t(FCL_EMPTY);
++  if (r == nullptr) {
++    // Prefer unused entries, then the oldest retired record. Never evict
++    // a live record just to admit a different address.
++    for (unsigned i = 0; i < fcl_diag_ways; ++i) {
++      FclDiagRecord& candidate = set.records[i];
++      if (candidate.state == FCL_EMPTY) {
++        r = &candidate;
++        break;
++      }
++      if (candidate.state == FCL_RETIRE_ENTER &&
++          (r == nullptr || candidate.generation < r->generation)) {
++        r = &candidate;
++      }
++    }
++    if (r != nullptr && r->state == FCL_RETIRE_ENTER) {
++      __atomic_fetch_add(&fcl_diag_retired_evictions, uint64_t(1), __ATOMIC_RELAXED);
++    }
++  }
++  if (r != nullptr) {
++    const uint64_t gen = __atomic_add_fetch(&fcl_diag_generation, uint64_t(1),
++                                            __ATOMIC_RELAXED);
++    *r = FclDiagRecord{slot, gen, next, 0, tid, tid, 0,
++                       FCL_LIVE, INIT, prior};
++  } else {
++    __atomic_fetch_add(&fcl_diag_alloc_miss, uint64_t(1), __ATOMIC_RELAXED);
++  }
++  fcl_diag_unlock(set);
++}
++
++void FclSymbolLinkDiagnostics::before_write(uintptr_t slot, uintptr_t old_next,
++                                            uintptr_t next, Operation op) {
++  const uint32_t tid = fcl_diag_tid();
++  FclDiagSet& set = fcl_diag_set(slot);
++  if (!fcl_diag_lock(set)) {
++    return;
++  }
++  FclDiagRecord* r = fcl_diag_find(set, slot);
++  if (r != nullptr) {
++    r->old_observed = old_next;
++    r->intended_next = next;
++    r->writer_tid = tid;
++    r->last_op = op;
++  } else {
++    __atomic_fetch_add(&fcl_diag_write_miss, uint64_t(1), __ATOMIC_RELAXED);
++  }
++  fcl_diag_unlock(set);
++}
++
++void FclSymbolLinkDiagnostics::retiring(uintptr_t slot) {
++  const uint32_t tid = fcl_diag_tid();
++  FclDiagSet& set = fcl_diag_set(slot);
++  if (!fcl_diag_lock(set)) {
++    return;
++  }
++  FclDiagRecord* r = fcl_diag_find(set, slot);
++  if (r != nullptr) {
++    r->state = FCL_RETIRE_ENTER;
++    r->retire_tid = tid;
++  } else {
++    __atomic_fetch_add(&fcl_diag_retire_miss, uint64_t(1), __ATOMIC_RELAXED);
++  }
++  fcl_diag_unlock(set);
++}
++
++void FclSymbolLinkDiagnostics::report(const char* op, uintptr_t slot,
++                                      uintptr_t target) {
++  FclDiagRecord snapshot = {};
++  const char* status = "BUSY";
++  FclDiagSet& set = fcl_diag_set(slot);
++  if (fcl_diag_lock(set)) {
++    FclDiagRecord* r = fcl_diag_find(set, slot);
++    if (r != nullptr) {
++      snapshot = *r;
++      status = "FOUND";
++    } else {
++      status = "MISSING";
++    }
++    fcl_diag_unlock(set);
++  }
++  // Report after unlocking. Keep all fields in VMError's 1024-byte message.
++  fatal("FCL_SYMBOL_LINK_SUSPECT V2 op=%s slot=" PTR_FORMAT
++        " target=" PTR_FORMAT " history=%s state=%s gen=" UINT64_FORMAT
++        " prior=%s last_op=%s intended_next=" PTR_FORMAT
++        " old_observed=" PTR_FORMAT " alloc_tid=%u writer_tid=%u retire_tid=%u"
++        " alloc_miss=" UINT64_FORMAT " write_miss=" UINT64_FORMAT
++        " retire_miss=" UINT64_FORMAT " lock_drop=" UINT64_FORMAT
++        " retired_evictions=" UINT64_FORMAT,
++        op, slot, target, status, fcl_diag_state(snapshot.state),
++        snapshot.generation, fcl_diag_state(snapshot.prior_state),
++        fcl_diag_op(snapshot.last_op), snapshot.intended_next,
++        snapshot.old_observed, snapshot.alloc_tid, snapshot.writer_tid,
++        snapshot.retire_tid, fcl_diag_count(&fcl_diag_alloc_miss),
++        fcl_diag_count(&fcl_diag_write_miss), fcl_diag_count(&fcl_diag_retire_miss),
++        fcl_diag_count(&fcl_diag_lock_drop), fcl_diag_count(&fcl_diag_retired_evictions));
++}
++#endif // Android AArch64
++
++// We used to not resize at all, so let's be conservative
+ // and not set it too short before we decide to resize,
+ // to match previous startup behavior
+ const double PREF_AVG_LIST_LEN = 8.0;
