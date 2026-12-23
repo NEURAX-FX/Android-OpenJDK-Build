@@ -9,10 +9,10 @@ on:
         options: [r27d, r28]
         default: r27d
       symbol_diagnostics:
-        description: 'SymbolTable build: baseline, V1, V2 history, or experimental reclaim-fence'
+        description: 'SymbolTable build: baseline, V1, V2 history, V3 hardware watch, or reclaim-fence'
         type: choice
-        options: [baseline, v1, v2, reclaim-fence]
-        default: reclaim-fence
+        options: [baseline, v1, v2, v3, reclaim-fence]
+        default: v3
 
 permissions:
   contents: read
@@ -25,7 +25,7 @@ jobs:
       JDK_COMMIT: b1ae8f3bc39b4ca870fe95dc385583cf565b1161
       NDK_REVISION: ${{ inputs.ndk }}
       SYMBOL_DIAGNOSTICS: ${{ inputs.symbol_diagnostics }}
-      BUILD_FLAVOR: ${{ inputs.symbol_diagnostics == 'reclaim-fence' && 'symbol-reclaim-fence' || inputs.symbol_diagnostics == 'v2' && 'symbol-link-diag-v2' || inputs.symbol_diagnostics == 'v1' && 'symbol-link-diag' || 'baseline' }}
+      BUILD_FLAVOR: ${{ inputs.symbol_diagnostics == 'v3' && 'symbol-watch-v3' || inputs.symbol_diagnostics == 'reclaim-fence' && 'symbol-reclaim-fence' || inputs.symbol_diagnostics == 'v2' && 'symbol-link-diag-v2' || inputs.symbol_diagnostics == 'v1' && 'symbol-link-diag' || 'baseline' }}
     steps:
       - name: Checkout historical FCL build scripts
         uses: actions/checkout@v4
@@ -45,6 +45,10 @@ jobs:
             patches/jdk25u_symbol_link_diagnostics.patch
             patches/jdk25u_symbol_link_history_v2.patch
             patches/jdk25u_symbol_reclaim_fence.patch
+            patches/jdk25u_symbol_watch_v3.patch
+            scripts/fcl-symbol-watch-v3.py
+            scripts/fcl-symbol-watch-v3.sh
+            scripts/fcl-v3-manifest.py
           sparse-checkout-cone-mode: false
 
       - name: Pin sources and toolchain
@@ -67,6 +71,9 @@ jobs:
           cp diagnostic-input/patches/jdk25u_symbol_link_diagnostics.patch patches/
           cp diagnostic-input/patches/jdk25u_symbol_link_history_v2.patch patches/
           cp diagnostic-input/patches/jdk25u_symbol_reclaim_fence.patch patches/
+          cp diagnostic-input/patches/jdk25u_symbol_watch_v3.patch patches/
+          bash -n diagnostic-input/scripts/fcl-symbol-watch-v3.sh
+          python3 -m py_compile diagnostic-input/scripts/fcl-symbol-watch-v3.py diagnostic-input/scripts/fcl-v3-manifest.py
           python3 - <<'PY'
           from pathlib import Path
           p = Path('build_jdk.sh')
@@ -75,7 +82,7 @@ jobs:
           new = '''git apply --check --whitespace=fix ../patches/jdk25u_android.diff
           git apply --whitespace=fix ../patches/jdk25u_android.diff
           case "$SYMBOL_DIAGNOSTICS" in
-            baseline|v1|v2|reclaim-fence) ;;
+            baseline|v1|v2|v3|reclaim-fence) ;;
             *) echo "Invalid diagnostic mode: $SYMBOL_DIAGNOSTICS" >&2; exit 1 ;;
           esac
           if [[ "$SYMBOL_DIAGNOSTICS" != "baseline" ]]; then
@@ -92,6 +99,11 @@ jobs:
             git apply --check ../patches/jdk25u_symbol_reclaim_fence.patch
             git apply ../patches/jdk25u_symbol_reclaim_fence.patch
             grep -F FCL_SYMBOL_RECLAIM_FENCE src/hotspot/share/classfile/symbolTable.cpp
+          fi
+          if [[ "$SYMBOL_DIAGNOSTICS" == "v3" ]]; then
+            git apply --check ../patches/jdk25u_symbol_watch_v3.patch
+            git apply ../patches/jdk25u_symbol_watch_v3.patch
+            grep -F fcl_v3_candidate src/hotspot/share/classfile/symbolTable.cpp
           fi'''
           if s.count(old) != 1:
               raise SystemExit('Unexpected FCL build_jdk.sh patch hook; refusing to build')
@@ -133,6 +145,7 @@ jobs:
           cp patches/jdk25u_symbol_link_diagnostics.patch symbols/
           cp patches/jdk25u_symbol_link_history_v2.patch symbols/
           cp patches/jdk25u_symbol_reclaim_fence.patch symbols/
+          cp patches/jdk25u_symbol_watch_v3.patch symbols/
           if [[ "$SYMBOL_DIAGNOSTICS" != "baseline" ]]; then
             LC_ALL=C grep -aFq FCL_SYMBOL_LINK_SUSPECT jreout/lib/server/libjvm.so
           fi
@@ -153,6 +166,18 @@ jobs:
           (cd symbols && find . -type f -print0 | sort -z | xargs -0 sha256sum) > SHA256SUMS
           mv SHA256SUMS symbols/
           sha256sum jreout/lib/server/libjvm.so
+          if [[ "$SYMBOL_DIAGNOSTICS" == "v3" ]]; then
+            mkdir -p symbols/fcl-v3-tools
+            cp diagnostic-input/scripts/fcl-symbol-watch-v3.{py,sh} symbols/fcl-v3-tools/
+            python3 diagnostic-input/scripts/fcl-v3-manifest.py \
+              "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" \
+              jreout/lib/server/libjvm.so \
+              "$build/images/symbols/lib/server/libjvm.debuginfo" \
+              symbols/fcl-v3-tools/fcl-v3-manifest.json
+            # Include generated tools and manifest in provenance checksums.
+            (cd symbols && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum) > SHA256SUMS
+            mv SHA256SUMS symbols/
+          fi
           tar -cJf jdk25-arm64-symbols.tar.xz symbols
 
       - name: Upload JRE
@@ -167,4 +192,12 @@ jobs:
         with:
           name: jdk25-arm64-symbols-${{ inputs.ndk }}-${{ env.BUILD_FLAVOR }}
           path: jdk25-arm64-symbols.tar.xz
+          if-no-files-found: error
+
+      - name: Upload lightweight V3 debugger tools
+        if: inputs.symbol_diagnostics == 'v3'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fcl-v3-debugger-${{ inputs.ndk }}
+          path: symbols/fcl-v3-tools/
           if-no-files-found: error
