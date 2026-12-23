@@ -1,0 +1,181 @@
+diff --git a/src/hotspot/share/utilities/concurrentHashTable.hpp b/src/hotspot/share/utilities/concurrentHashTable.hpp
+--- a/src/hotspot/share/utilities/concurrentHashTable.hpp
++++ b/src/hotspot/share/utilities/concurrentHashTable.hpp
+@@ -38,8 +38,18 @@
+ // type kept inside each Node and CONFIG contains hash and allocation methods.
+ // A CALLBACK_FUNC and LOOKUP_FUNC needs to be provided for get and insert.
+ 
+-class Thread;
+-class Mutex;
++class Thread;
++class Mutex;
++
++#if defined(__ANDROID__) && defined(__aarch64__)
++namespace FclSymbolWatch {
++  void consider(uintptr_t slot, const void* value);
++  void retiring(uintptr_t slot);
++  void before(uintptr_t slot, uintptr_t next);
++  void after(uintptr_t slot, uintptr_t next);
++  void suspect(uintptr_t slot, uintptr_t target, const char* operation);
++}
++#endif
+ 
+ template <typename CONFIG, MemTag MT>
+ class ConcurrentHashTable : public CHeapObj<MT> {
+@@ -82,7 +92,8 @@
+ #if defined(__ANDROID__) && defined(__aarch64__)
+       if (MT == mtSymbol && node != nullptr &&
+           (((uintptr_t)node & (uintptr_t)0xffffffffu) == 0)) {
+-        fatal("FCL_SYMBOL_LINK_SUSPECT op=%s slot=" PTR_FORMAT " target=" PTR_FORMAT,
++        FclSymbolWatch::suspect((uintptr_t)slot, (uintptr_t)node, operation);
++        fatal("FCL_SYMBOL_LINK_SUSPECT op=%s slot=" PTR_FORMAT " target=" PTR_FORMAT,
+               operation, (uintptr_t)slot, (uintptr_t)node);
+       }
+ #endif
+@@ -90,7 +101,10 @@
+ 
+     Node(const VALUE& value, Node* next = nullptr)
+       : _next(next), _value(value) {
+-      check_link("construct-next", &_next, next);
++      check_link("construct-next", &_next, next);
++#if defined(__ANDROID__) && defined(__aarch64__)
++      if (MT == mtSymbol) FclSymbolWatch::consider((uintptr_t)&_next, &_value);
++#endif
+       assert((((uintptr_t)this) & ((uintptr_t)0x3)) == 0,
+              "Must 16 bit aligned.");
+     }
+@@ -98,7 +112,13 @@
+     Node* next() const;
+     void set_next(Node* node) {
+       check_link("write-next", &_next, node);
+-      _next = node;
++#if defined(__ANDROID__) && defined(__aarch64__)
++      if (MT == mtSymbol) FclSymbolWatch::before((uintptr_t)&_next, (uintptr_t)node);
++#endif
++      _next = node;
++#if defined(__ANDROID__) && defined(__aarch64__)
++      if (MT == mtSymbol) FclSymbolWatch::after((uintptr_t)&_next, (uintptr_t)node);
++#endif
+     }
+     Node* const volatile * next_ptr() { return &_next; }
+ #ifdef ASSERT
+@@ -114,7 +134,10 @@
+     }
+     // Destroys a node.
+     static void destroy_node(void* context, Node* node) {
+-      CONFIG::free_node(context, (void*)node, node->_value);
++#if defined(__ANDROID__) && defined(__aarch64__)
++      if (MT == mtSymbol) FclSymbolWatch::retiring((uintptr_t)&node->_next);
++#endif
++      CONFIG::free_node(context, (void*)node, node->_value);
+     }
+ 
+     void print_on(outputStream* st) const {};
+diff --git a/src/hotspot/share/utilities/concurrentHashTable.inline.hpp b/src/hotspot/share/utilities/concurrentHashTable.inline.hpp
+--- a/src/hotspot/share/utilities/concurrentHashTable.inline.hpp
++++ b/src/hotspot/share/utilities/concurrentHashTable.inline.hpp
+@@ -91,7 +91,14 @@
+   Node* old = *dst;
+   Node::check_link("overwrite-old-link", dst, clear_state(old));
+   Node::check_link("write-link", dst, clear_state(node));
+-  Atomic::release_store(tmp, clear_set_state(node, old));
++  Node* updated = clear_set_state(node, old);
++#if defined(__ANDROID__) && defined(__aarch64__)
++  if (MT == mtSymbol && dst != &_first) FclSymbolWatch::before((uintptr_t)dst, (uintptr_t)updated);
++#endif
++  Atomic::release_store(tmp, updated);
++#if defined(__ANDROID__) && defined(__aarch64__)
++  if (MT == mtSymbol && dst != &_first) FclSymbolWatch::after((uintptr_t)dst, (uintptr_t)updated);
++#endif
+ }
+ 
+ template <typename CONFIG, MemTag MT>
+diff --git a/src/hotspot/share/classfile/symbolTable.cpp b/src/hotspot/share/classfile/symbolTable.cpp
+--- a/src/hotspot/share/classfile/symbolTable.cpp
++++ b/src/hotspot/share/classfile/symbolTable.cpp
+@@ -43,7 +43,84 @@
+ #include "utilities/concurrentHashTableTasks.inline.hpp"
+ #include "utilities/utf8.hpp"
+ 
+-// We used to not resize at all, so let's be conservative
++#if defined(__ANDROID__) && defined(__aarch64__)
++// FCL V3: debugger-controlled selection. No changes to Node layout, no
++// allocations, no logging or traps without an attached debugger. The debugger
++// edits these control words only with every inferior thread stopped.
++extern "C" {
++  __attribute__((used)) uint64_t fcl_v3_stride = 0;
++  __attribute__((used)) uintptr_t fcl_v3_slots[4] = {};
++  __attribute__((used)) char fcl_v3_filter[128] = {};
++  // Distinct, non-inlined instruction sites; arguments are in AAPCS64 x0-x2
++  // at entry. GDB uses ELF symbol values, not hard-coded binary offsets.
++  __attribute__((noinline, used)) void fcl_v3_candidate(uintptr_t slot, const void* bytes, size_t len) {
++    asm volatile("nop" : : "r"(slot), "r"(bytes), "r"(len) : "memory");
++  }
++  __attribute__((noinline, used)) void fcl_v3_retire(uintptr_t slot) {
++    asm volatile("nop\n nop" : : "r"(slot) : "memory");
++  }
++  __attribute__((noinline, used)) void fcl_v3_before(uintptr_t slot, uintptr_t next) {
++    asm volatile("nop\n nop\n nop" : : "r"(slot), "r"(next) : "memory");
++  }
++  __attribute__((noinline, used)) void fcl_v3_after(uintptr_t slot, uintptr_t next) {
++    asm volatile("nop\n nop\n nop\n nop" : : "r"(slot), "r"(next) : "memory");
++  }
++  __attribute__((noinline, used)) void fcl_v3_suspect(uintptr_t slot, uintptr_t target, const char* op) {
++    asm volatile("nop\n nop\n nop\n nop\n nop" : : "r"(slot), "r"(target), "r"(op) : "memory");
++  }
++}
++static uint64_t fcl_v3_counter = 0;
++
++static bool fcl_v3_is_watched(uintptr_t slot) {
++  if (__atomic_load_n(&fcl_v3_stride, __ATOMIC_RELAXED) == 0) return false;
++  for (unsigned i = 0; i < 4; ++i) {
++    if (__atomic_load_n(&fcl_v3_slots[i], __ATOMIC_RELAXED) == slot) return true;
++  }
++  return false;
++}
++
++void FclSymbolWatch::consider(uintptr_t slot, const void* value) {
++  const uint64_t stride = __atomic_load_n(&fcl_v3_stride, __ATOMIC_RELAXED);
++  if (stride == 0) return;
++  const Symbol* sym = static_cast<const Symbol*>(value);
++  const u1* bytes = sym->bytes();
++  const size_t len = sym->utf8_length();
++  // Filter is a debugger-written, NUL-terminated byte substring.
++  size_t n = 0;
++  while (n < sizeof(fcl_v3_filter) && fcl_v3_filter[n] != 0) ++n;
++  if (n != 0) {
++    bool match = false;
++    for (size_t i = 0; i + n <= len; ++i) {
++      if (memcmp(bytes + i, fcl_v3_filter, n) == 0) {
++        match = true;
++        break;
++      }
++    }
++    if (!match) return;
++  }
++  if (__atomic_add_fetch(&fcl_v3_counter, uint64_t(1), __ATOMIC_RELAXED) % stride == 0) {
++    fcl_v3_candidate(slot, bytes, len);
++  }
++}
++
++void FclSymbolWatch::retiring(uintptr_t slot) {
++  if (fcl_v3_is_watched(slot)) fcl_v3_retire(slot);
++}
++
++void FclSymbolWatch::before(uintptr_t slot, uintptr_t next) {
++  if (fcl_v3_is_watched(slot)) fcl_v3_before(slot, next);
++}
++
++void FclSymbolWatch::after(uintptr_t slot, uintptr_t next) {
++  if (fcl_v3_is_watched(slot)) fcl_v3_after(slot, next);
++}
++
++void FclSymbolWatch::suspect(uintptr_t slot, uintptr_t target, const char* operation) {
++  fcl_v3_suspect(slot, target, operation);
++}
++#endif // Android AArch64
++
++// We used to not resize at all, so let's be conservative
+ // and not set it too short before we decide to resize,
+ // to match previous startup behavior
+ const double PREF_AVG_LIST_LEN = 8.0;
